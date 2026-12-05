@@ -1,0 +1,396 @@
+name: Build FaceHAL (lag fix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gap_ms:
+        description: "Min ms between scanned frames (higher = smoother UI, slower unlock)"
+        default: "80"
+      nice:
+        description: "HAL process nice value 0-19 (higher = yields more to UI)"
+        default: "6"
+      cam_fps:
+        description: "Camera max fps (0 = leave camera default)"
+        default: "15"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      GAP_MS: ${{ inputs.gap_ms }}
+      NICE: ${{ inputs.nice }}
+      CAM_FPS: ${{ inputs.cam_fps }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply lag fix
+        run: |
+          cat > "$RUNNER_TEMP/patch.py" <<'PY'
+          import os
+          import sys
+
+          GAP = int(os.environ.get("GAP_MS", "80"))
+          NICE = int(os.environ.get("NICE", "6"))
+          FPS = int(os.environ.get("CAM_FPS", "15"))
+          mode = sys.argv[1]
+
+
+          def rd(path):
+              with open(path, encoding="utf-8", newline="") as f:
+                  return f.read()
+
+
+          def wr(path, text):
+              with open(path, "w", encoding="utf-8", newline="") as f:
+                  f.write(text)
+
+
+          def sub(text, old, new, name):
+              count = text.count(old)
+              if count != 1:
+                  sys.exit("patch anchor '%s' matched %d times" % (name, count))
+              return text.replace(old, new)
+
+
+          if mode == "rust":
+              path = "rust/service/src/session.rs"
+              s = rd(path)
+              s = sub(
+                  s,
+                  "const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(10);\n",
+                  "const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(10);\n"
+                  "// Lag fix: cap the scan rate and the UI callback rate so the scan does not\n"
+                  "// starve SystemUI / SurfaceFlinger (GPU delegate + CPU) while it runs.\n"
+                  "const AUTH_FRAME_INTERVAL: Duration = Duration::from_millis(%d);\n"
+                  "const AUTH_CALLBACK_INTERVAL: Duration = Duration::from_millis(300);\n" % GAP,
+                  "consts",
+              )
+              s = sub(
+                  s,
+                  "                let mut mismatch_frames = 0usize;\n",
+                  "                let mut mismatch_frames = 0usize;\n"
+                  "                let mut last_frame_callback: Option<(i32, Instant)> = None;\n",
+                  "state",
+              )
+              s = sub(
+                  s,
+                  "                    frame_count += 1;\n                    let mut frame_mismatch = false;\n",
+                  "                    frame_count += 1;\n"
+                  "                    let frame_started = Instant::now();\n"
+                  "                    let mut frame_mismatch = false;\n",
+                  "frame_started",
+              )
+              s = sub(
+                  s,
+                  "                        send_authentication_frame(&callback, status);\n",
+                  "                        send_authentication_frame_throttled(\n"
+                  "                            &callback,\n"
+                  "                            status,\n"
+                  "                            &mut last_frame_callback,\n"
+                  "                        );\n",
+                  "quality cb",
+              )
+              s = sub(
+                  s,
+                  "                        send_authentication_frame(&callback, STATUS_UNLOCK_FAILED);\n",
+                  "                        send_authentication_frame_throttled(\n"
+                  "                            &callback,\n"
+                  "                            STATUS_UNLOCK_FAILED,\n"
+                  "                            &mut last_frame_callback,\n"
+                  "                        );\n",
+                  "mismatch cb",
+              )
+              s = sub(
+                  s,
+                  "                    }\n                }\n                if mismatch_frames > 0 {\n",
+                  "                    }\n"
+                  "                    if let Some(rest) = AUTH_FRAME_INTERVAL.checked_sub(frame_started.elapsed()) {\n"
+                  "                        thread::sleep(rest);\n"
+                  "                    }\n"
+                  "                }\n"
+                  "                if mismatch_frames > 0 {\n",
+                  "pace",
+              )
+              s = sub(
+                  s,
+                  "fn send_authentication_frame(callback: &Strong<dyn ISessionCallback>, status: i32) {\n",
+                  "fn send_authentication_frame_throttled(\n"
+                  "    callback: &Strong<dyn ISessionCallback>,\n"
+                  "    status: i32,\n"
+                  "    last: &mut Option<(i32, Instant)>,\n"
+                  ") {\n"
+                  "    let now = Instant::now();\n"
+                  "    if let Some((previous, at)) = *last {\n"
+                  "        if previous == status && now.duration_since(at) < AUTH_CALLBACK_INTERVAL {\n"
+                  "            return;\n"
+                  "        }\n"
+                  "    }\n"
+                  "    *last = Some((status, now));\n"
+                  "    send_authentication_frame(callback, status);\n"
+                  "}\n\n"
+                  "fn send_authentication_frame(callback: &Strong<dyn ISessionCallback>, status: i32) {\n",
+                  "throttle fn",
+              )
+              wr(path, s)
+
+              path = "rust/service/src/main.rs"
+              s = rd(path)
+              s = sub(
+                  s,
+                  "const INSTANCE: &str",
+                  "unsafe extern \"C\" {\n    fn setpriority(which: i32, who: u32, prio: i32) -> i32;\n}\n\nconst INSTANCE: &str",
+                  "extern",
+              )
+              s = sub(
+                  s,
+                  "    ProcessState::set_thread_pool_max_thread_count(4);\n",
+                  "    // Lag fix: run the whole HAL (and its camera worker / algorithm threads, which\n"
+                  "    // inherit this) at lower priority than the UI. Raising nice needs no privilege.\n"
+                  "    unsafe { setpriority(0, 0, %d) };\n\n"
+                  "    ProcessState::set_thread_pool_max_thread_count(4);\n" % NICE,
+                  "nice",
+              )
+              wr(path, s)
+
+          elif mode == "cpp":
+              path = "native/CameraBridge.cpp"
+              s = rd(path)
+
+              convert = r'''bool convertPlanesToNv21(
+                  const uint8_t* y, int yLength, int32_t yRowStride, int32_t yPixelStride,
+                  const uint8_t* u, int uLength, int32_t uRowStride, int32_t uPixelStride,
+                  const uint8_t* v, int vLength, int32_t vRowStride, int32_t vPixelStride,
+                  int32_t cropLeft, int32_t cropTop, int32_t cropWidth, int32_t cropHeight,
+                  uint8_t* output, int32_t outputWidth, int32_t outputHeight) {
+              if (y == nullptr || u == nullptr || v == nullptr || yLength <= 0 || uLength <= 0 ||
+                  vLength <= 0 || yRowStride <= 0 || uRowStride <= 0 || vRowStride <= 0 ||
+                  yPixelStride <= 0 || uPixelStride <= 0 || vPixelStride <= 0) {
+                  return false;
+              }
+              const int32_t chromaWidth = outputWidth / 2;
+              const int32_t chromaHeight = outputHeight / 2;
+              std::vector<size_t> lumaColumn(static_cast<size_t>(outputWidth));
+              std::vector<size_t> uColumn(static_cast<size_t>(chromaWidth));
+              std::vector<size_t> vColumn(static_cast<size_t>(chromaWidth));
+              for (int32_t column = 0; column < outputWidth; ++column) {
+                  const int32_t sourceX = cropLeft + static_cast<int32_t>(
+                          static_cast<int64_t>(column) * cropWidth / outputWidth);
+                  lumaColumn[static_cast<size_t>(column)] = static_cast<size_t>(sourceX) * yPixelStride;
+              }
+              for (int32_t column = 0; column < chromaWidth; ++column) {
+                  const int32_t sourceX = cropLeft / 2 + static_cast<int32_t>(
+                          static_cast<int64_t>(column) * (cropWidth / 2) / chromaWidth);
+                  uColumn[static_cast<size_t>(column)] = static_cast<size_t>(sourceX) * uPixelStride;
+                  vColumn[static_cast<size_t>(column)] = static_cast<size_t>(sourceX) * vPixelStride;
+              }
+              // Source indices only grow with row and column, so the last sample of each plane is
+              // the largest index: one check per plane replaces the per-pixel bounds checks.
+              const int32_t lastLumaRow = cropTop + static_cast<int32_t>(
+                      static_cast<int64_t>(outputHeight - 1) * cropHeight / outputHeight);
+              const int32_t lastChromaRow = cropTop / 2 + static_cast<int32_t>(
+                      static_cast<int64_t>(chromaHeight - 1) * (cropHeight / 2) / chromaHeight);
+              if (static_cast<size_t>(lastLumaRow) * yRowStride + lumaColumn.back() >=
+                          static_cast<size_t>(yLength) ||
+                  static_cast<size_t>(lastChromaRow) * uRowStride + uColumn.back() >=
+                          static_cast<size_t>(uLength) ||
+                  static_cast<size_t>(lastChromaRow) * vRowStride + vColumn.back() >=
+                          static_cast<size_t>(vLength)) {
+                  return false;
+              }
+              const bool lumaContiguous = yPixelStride == 1 && cropWidth == outputWidth;
+              for (int32_t row = 0; row < outputHeight; ++row) {
+                  const int32_t sourceY = cropTop + static_cast<int32_t>(
+                          static_cast<int64_t>(row) * cropHeight / outputHeight);
+                  const uint8_t* source = y + static_cast<size_t>(sourceY) * yRowStride;
+                  uint8_t* destination = output + static_cast<size_t>(row) * outputWidth;
+                  if (lumaContiguous) {
+                      std::memcpy(destination, source + cropLeft, static_cast<size_t>(outputWidth));
+                  } else {
+                      for (int32_t column = 0; column < outputWidth; ++column) {
+                          destination[column] = source[lumaColumn[static_cast<size_t>(column)]];
+                      }
+                  }
+              }
+              uint8_t* chromaOutput = output + static_cast<size_t>(outputWidth) * outputHeight;
+              const bool interleaved = cropWidth == outputWidth && uPixelStride == 2 &&
+                      vPixelStride == 2 && u == v + 1 && uRowStride == vRowStride;
+              for (int32_t row = 0; row < chromaHeight; ++row) {
+                  const int32_t sourceY = cropTop / 2 + static_cast<int32_t>(
+                          static_cast<int64_t>(row) * (cropHeight / 2) / chromaHeight);
+                  const uint8_t* vRow = v + static_cast<size_t>(sourceY) * vRowStride;
+                  const uint8_t* uRow = u + static_cast<size_t>(sourceY) * uRowStride;
+                  uint8_t* destination = chromaOutput + static_cast<size_t>(row) * outputWidth;
+                  if (interleaved) {
+                      std::memcpy(destination, vRow + cropLeft, static_cast<size_t>(outputWidth));
+                  } else {
+                      for (int32_t column = 0; column < chromaWidth; ++column) {
+                          destination[2 * column] = vRow[vColumn[static_cast<size_t>(column)]];
+                          destination[2 * column + 1] = uRow[uColumn[static_cast<size_t>(column)]];
+                      }
+                  }
+              }
+              return true;
+          }
+
+          '''
+              start_anchor = (
+                  "    for (int32_t row = 0; row < outputHeight; ++row) {\n"
+                  "        const int32_t sourceY = cropTop + static_cast<int32_t>(\n"
+              )
+              end_anchor = "    return static_cast<int32_t>(frameSize);\n}\n\nint32_t nextLocalNv21("
+              if s.count(start_anchor) != 1 or s.count(end_anchor) != 1:
+                  sys.exit("copyNv21 loop anchors not unique")
+              a = s.index(start_anchor)
+              b = s.index(end_anchor)
+              if b < a:
+                  sys.exit("copyNv21 anchors out of order")
+              call = (
+                  "    if (!convertPlanesToNv21(\n"
+                  "                y, yLength, yRowStride, yPixelStride, u, uLength, uRowStride, uPixelStride,\n"
+                  "                v, vLength, vRowStride, vPixelStride, cropLeft, cropTop, cropWidth,\n"
+                  "                cropHeight, output, outputWidth, outputHeight)) {\n"
+                  "        return kBadFrame;\n"
+                  "    }\n"
+              )
+              s = s[:a] + call + s[b:]
+              s = sub(s, "int32_t copyNv21(\n", convert + "int32_t copyNv21(\n", "convert fn")
+
+              if FPS > 0:
+                  fps_block = r'''    {
+                  // Lag fix: ask for a lower preview rate (less ISP / copy / wakeup load).
+                  constexpr int32_t kTargetMaxFps = %d;
+                  ACameraMetadata* characteristics = nullptr;
+                  if (ACameraManager_getCameraCharacteristics(
+                              camera->manager, selection.id.c_str(), &characteristics) == ACAMERA_OK &&
+                      characteristics != nullptr) {
+                      ACameraMetadata_const_entry ranges{};
+                      if (ACameraMetadata_getConstEntry(
+                                  characteristics, ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+                                  &ranges) == ACAMERA_OK &&
+                          ranges.type == ACAMERA_TYPE_INT32) {
+                          int32_t best[2] = {0, 0};
+                          for (uint32_t index = 0; index + 1 < ranges.count; index += 2) {
+                              const int32_t low = ranges.data.i32[index];
+                              const int32_t high = ranges.data.i32[index + 1];
+                              if (high > kTargetMaxFps || high < 10 || low > high) {
+                                  continue;
+                              }
+                              if (high > best[1] || (high == best[1] && low > best[0])) {
+                                  best[0] = low;
+                                  best[1] = high;
+                              }
+                          }
+                          if (best[1] > 0 &&
+                              ACaptureRequest_setEntry_i32(
+                                      camera->request, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, best) ==
+                                      ACAMERA_OK) {
+                              std::fprintf(stderr, "FaceHAL camera worker v2: target fps %%d-%%d\n",
+                                           best[0], best[1]);
+                          }
+                      }
+                      ACameraMetadata_free(characteristics);
+                  }
+              }
+          ''' % FPS
+                  s = sub(
+                      s,
+                      "    const uint8_t controlMode = ACAMERA_CONTROL_MODE_AUTO;\n",
+                      fps_block + "    const uint8_t controlMode = ACAMERA_CONTROL_MODE_AUTO;\n",
+                      "fps",
+                  )
+              wr(path, s)
+          else:
+              sys.exit("usage: patch_facehal.py rust|cpp")
+          print("patched", mode)
+          PY
+          python3 "$RUNNER_TEMP/patch.py" rust
+          python3 "$RUNNER_TEMP/patch.py" cpp
+
+      - name: Build
+        run: |
+          set -uo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          API=29
+          if [ ! -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android$API-clang" ]; then
+            curl -sSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+            unzip -q /tmp/ndk.zip -d /tmp && NDK=/tmp/android-ndk-r27c
+          fi
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          CC="$TC/bin/aarch64-linux-android$API-clang"
+          CXX="$TC/bin/aarch64-linux-android$API-clang++"
+          AR="$TC/bin/llvm-ar"; NM="$TC/bin/llvm-nm"
+          ROOT="$PWD"; WS="$ROOT/standalone-build"; STUBS="$RUNNER_TEMP/stubs"
+          mkdir -p "$STUBS" "$WS/native"
+          cp "$TC/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$STUBS/"
+          rustup toolchain install stable --profile minimal -t aarch64-linux-android >/dev/null 2>&1 || true
+          rustup default stable >/dev/null 2>&1 || true
+          if ls "$TC"/lib/libclang.so* "$TC"/lib/libclang-*.so* >/dev/null 2>&1; then
+            export LIBCLANG_PATH="$TC/lib"
+          else
+            sudo apt-get install -y libclang-dev >/dev/null 2>&1
+            export LIBCLANG_PATH="$(dirname "$(ls /usr/lib/llvm-*/lib/libclang*.so* | head -1)")"
+          fi
+          export FACEHAL_ROOT="$ROOT" ANDROID_NDK_HOME="$NDK" FACEHAL_ANDROID_API=$API
+          export BINDER_PLATFORM_HEADERS="$WS/third_party/binder-headers/include_platform"
+          export BINDER_NDK_LIB_DIR="$TC/sysroot/usr/lib/aarch64-linux-android/$API"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR"
+          export ANDROID_SYSTEM_LIB64="$STUBS" ANDROID_VENDOR_LIB64="$STUBS"
+          EXTRA="AImageReader_getWindowNativeHandle ANativeWindow_readFromParcel ANativeWindow_writeToParcel"
+
+          compile_bridge() {
+            rm -f "$WS"/native/*.o "$WS"/native/*.a
+            for item in CameraBridge:-DFACEHAL_VENDOR_CAMERA_NDK=1 PreviewBridge: SenseTimeBridge:; do
+              n="${item%%:*}"; fl="${item#*:}"
+              "$CXX" $fl -std=c++17 -O2 -fPIC -Wall -Wextra -I native -c "native/$n.cpp" -o "$WS/native/$n.o" || return 1
+            done
+            "$AR" rcs "$WS/native/libfacehal_bridge.a" "$WS"/native/*.o
+          }
+
+          # Link stub for vendor-only libs (real ones live on the phone; only names matter here).
+          mkstub() {
+            { "$NM" -u "$WS"/native/*.o | awk '{print $NF}' | grep -E '^(ACamera|ACapture)'
+              echo $EXTRA | tr ' ' '\n'; } | sort -u | sed 's/.*/void &(void) {}/' > /tmp/stub.c
+            "$CC" -shared -fPIC -nostdlib -Wl,-soname,libcamera2ndk_vendor.so -o "$STUBS/libcamera2ndk_vendor.so" /tmp/stub.c
+          }
+
+          cargo_build() {
+            mkstub || return 1
+            for i in 1 2 3 4; do
+              ( cd "$WS" && cargo build --release --target aarch64-linux-android -p facehal_service ) > /tmp/cargo.log 2>&1 && return 0
+              new="$(grep -oE 'undefined symbol: A[A-Za-z]+_[A-Za-z0-9_]+' /tmp/cargo.log | awk '{print $3}' | sort -u | tr '\n' ' ')"
+              [ -z "$new" ] && return 1
+              EXTRA="$EXTRA $new"; mkstub || return 1
+            done
+            return 1
+          }
+
+          attempt() {
+            : > /tmp/bridge.log
+            compile_bridge > /tmp/bridge.log 2>&1 || { echo "::group::C++ bridge errors"; tail -40 /tmp/bridge.log; echo "::endgroup::"; return 1; }
+            cargo_build || { echo "::group::cargo errors"; tail -60 /tmp/cargo.log; echo "::endgroup::"; return 1; }
+          }
+
+          tier=""
+          if attempt; then tier="full (Rust + camera C++ patches)"
+          else
+            echo "Full build failed, retrying with Rust patches only"
+            git checkout -- native/CameraBridge.cpp
+            if attempt; then tier="Rust patches only (camera C++ patch failed to build)"; fi
+          fi
+          [ -n "$tier" ] || { echo "::error::build failed, see logs above"; exit 1; }
+
+          BIN="$WS/target/aarch64-linux-android/release/facehal_service"
+          mkdir -p out/vendor/bin/hw
+          install -m 0755 "$BIN" out/vendor/bin/hw/android.hardware.biometrics.face-service.facehal
+          {
+            echo "### FaceHAL lag fix"
+            echo "- build: $tier"
+            echo "- frame gap ${GAP_MS} ms, nice ${NICE}, camera max fps ${CAM_FPS}"
+            echo "- needed libs: $("$TC/bin/llvm-readelf" -d "$BIN" | grep -oE 'NEEDED.*\[.*\]' | grep -oE '\[.*\]' | tr -d '[]' | tr '\n' ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: facehal-lagfix
+          path: out/
+          if-no-files-found: error
